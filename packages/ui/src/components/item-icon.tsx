@@ -120,6 +120,7 @@ export function IconPicker({
                 <span className="text-sm font-medium">All emojis</span>
               </div>
               <Input
+                autoFocus
                 aria-label="Search emojis or paste one"
                 placeholder="Search emojis or paste one…"
                 value={query}

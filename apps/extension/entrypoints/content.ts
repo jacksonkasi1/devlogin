@@ -34,16 +34,73 @@ export default defineContentScript({
       filling = true
       try {
         const result = await fillForm(instruction)
+        if (instruction.pendingId) void pending()
         if (instruction.submit) completedUrl = location.href
         return result
+      } catch (error) {
+        if (instruction.pendingId)
+          void send({ type: "dismiss", id: instruction.pendingId }).catch(
+            () => {}
+          )
+        throw error
       } finally {
         filling = false
       }
     }
-    const ui = inpage(perform, async () => {
-      pageContext = await send<PageContext>({ type: "page" })
+    let generation = 0
+    async function refresh() {
+      const current = ++generation
+      const next = await send<PageContext>({ type: "page" }).catch((error) => {
+        if (current === generation) throw error
+        return null
+      })
+      if (!next || current !== generation) return false
+      pageContext = next
       pageAt = Date.now()
+      ui.setSettings(next.settings)
+      return true
+    }
+    const ui = inpage(perform, async () => {
+      await refresh()
     })
+    function renderPicker(force = false) {
+      const project = pageContext?.project
+      ui.floating(
+        pageContext &&
+          (!project || isLoginPage(project, location.href)) &&
+          detectForm(project ?? undefined) &&
+          completedUrl !== location.href
+          ? pageContext
+          : null,
+        force
+      )
+    }
+    async function changed() {
+      const updateInline = ui.hasSuggestions() || !pageContext?.accounts.length
+      pageAt = 0
+      try {
+        if (!(await refresh())) return
+        renderPicker(true)
+        const input = document.activeElement
+        if (
+          updateInline &&
+          input instanceof HTMLInputElement &&
+          !filling &&
+          pageContext
+        ) {
+          const fields = detectForm(pageContext.project ?? undefined)
+          if (fields && (input === fields.email || input === fields.password)) {
+            ui.suggest(input, pageContext, ui.currentQuery())
+            return
+          }
+        }
+        ui.closeSuggestions()
+      } catch {
+        pageContext = null
+        ui.floating(null)
+        ui.closeSuggestions()
+      }
+    }
     async function pending() {
       try {
         const candidate = await send<Pending | null>({ type: "pending" })
@@ -58,19 +115,9 @@ export default defineContentScript({
       lastCheck = Date.now()
       try {
         if (Date.now() - pageAt > 30_000) {
-          pageContext = await send<PageContext>({ type: "page" })
-          pageAt = Date.now()
-          ui.setSettings(pageContext.settings)
+          if (!(await refresh())) return
         }
-        const project = pageContext?.project
-        ui.floating(
-          project &&
-            isLoginPage(project, location.href) &&
-            detectForm(project) &&
-            completedUrl !== location.href
-            ? pageContext
-            : null
-        )
+        renderPicker()
         if (completedUrl === location.href) return
         const context = await send<Context>({ type: "context" })
         if (!context) return
@@ -144,9 +191,13 @@ export default defineContentScript({
             document
         )
     }
+    let typed: HTMLInputElement | null = null
+    const typedQuery = (input: HTMLInputElement) =>
+      typed === input ? input.value.trim() : ""
     const focus = async (event: FocusEvent) => {
       if (filling || !(event.target instanceof HTMLInputElement)) return
       ui.closeSuggestions()
+      typed = null
       const input = event.target
       try {
         if (
@@ -155,21 +206,41 @@ export default defineContentScript({
           location.hostname === "127.0.0.1" ||
           location.hostname === "[::1]"
         ) {
-          pageContext = await send<PageContext>({ type: "page" })
-          pageAt = Date.now()
-          ui.setSettings(pageContext.settings)
+          if (!(await refresh())) return
         }
         if (document.activeElement === input && !filling && ui.signup(input))
           return
-        if (filling || document.activeElement !== input || !pageContext.project)
-          return
-        const fields = detectForm(pageContext.project)
-        if (fields && (input === fields.email || input === fields.password))
-          ui.suggest(input, pageContext)
+        if (filling || document.activeElement !== input || !pageContext) return
+        const fields = detectForm(pageContext.project ?? undefined)
+        if (fields && (input === fields.email || input === fields.password)) {
+          ui.suggest(
+            input,
+            pageContext,
+            input === fields.email ? typedQuery(input) : ""
+          )
+        }
       } catch {
         ui.closeSuggestions()
       }
     }
+    const inputSearch = (event: Event) => {
+      const input = event.target
+      if (
+        !event.isTrusted ||
+        filling ||
+        !(input instanceof HTMLInputElement) ||
+        input.type === "password" ||
+        document.activeElement !== input
+      )
+        return
+      typed = input
+      if (
+        pageContext &&
+        detectForm(pageContext.project ?? undefined)?.email === input
+      )
+        ui.search(input, pageContext)
+    }
+    document.addEventListener("input", inputSearch, true)
     document.addEventListener("submit", submit, true)
     document.addEventListener("click", click, true)
     document.addEventListener("focusin", focus, true)
@@ -183,7 +254,7 @@ export default defineContentScript({
             }
           | Fill
           | { type: "ui-settings-changed"; settings: UiSettings }
-          | { type: "local-identity-changed" },
+          | { type: "logins-changed" },
         sender,
         respond
       ) => {
@@ -203,12 +274,8 @@ export default defineContentScript({
             .catch((e) => respond({ ok: false, error: e.message }))
           return true
         }
-        if (message.type === "local-identity-changed") {
-          pageContext = null
-          pageAt = 0
-          completedUrl = ""
-          ui.closeSuggestions()
-          void tick()
+        if (message.type === "logins-changed") {
+          void changed()
           return
         }
         if (message.type === "ui-settings-changed") {
@@ -248,6 +315,7 @@ export default defineContentScript({
     })
     ctx.setInterval(() => {
       if (previousUrl !== location.href) {
+        generation++
         previousUrl = location.href
         completedUrl = ""
         lastCheck = 0
@@ -265,6 +333,7 @@ export default defineContentScript({
     ctx.onInvalidated(() => {
       observer.disconnect()
       ui.destroy()
+      document.removeEventListener("input", inputSearch, true)
       document.removeEventListener("submit", submit, true)
       document.removeEventListener("click", click, true)
       document.removeEventListener("focusin", focus, true)

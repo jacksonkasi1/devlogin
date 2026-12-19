@@ -98,3 +98,39 @@ test("login websites match exact origins, ports and path boundaries", () => {
     accountMatches({ ...a, websites: [] }, "https://beta.example.com")
   ).toBe(false)
 })
+
+import { searchLogins } from "../apps/extension/src/login-search"
+test("vault search ranks exact, prefix and partial matches and searches secondary websites", () => {
+  const folder = project("Finance", [])
+  const accounts = ["My Studio", "Studio Prod", "Studio"].map(
+    (label, i) =>
+      ({
+        id: String(i),
+        project_id: folder.id,
+        label,
+        email: "user" + i + "@example.test",
+        login_type: "password",
+        tags: ["billing"],
+        websites: [
+          { url: "https://app.example.test/" },
+          { url: "https://secondary.example.test/" },
+        ],
+      }) as Account
+  )
+  const search = (query: string) =>
+    searchLogins(
+      {
+        projects: [folder],
+        accounts,
+        preferences: [],
+        revision: "1",
+      },
+      [],
+      "http://localhost:3000/login",
+      query
+    ).map((item) => item.id)
+  expect(search(" STUDIO ")).toEqual(["2", "1", "0"])
+  expect(search("finance USER1 billing secondary.example")).toEqual(["1"])
+  expect(search("user0@example.test")).toEqual(["0"])
+  expect(search(" ")).toEqual([])
+})

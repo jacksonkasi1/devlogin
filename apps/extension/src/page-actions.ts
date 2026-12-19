@@ -1,7 +1,9 @@
+import { searchLogins } from "./login-search"
 import { openTools } from "./tools-window"
 import { browser, type Browser } from "wxt/browser"
 import {
-  accountMatches,
+  accountWebsites,
+  websiteMatches,
   accountProject,
   siteProjects,
   normalizeWebsite,
@@ -10,7 +12,13 @@ import {
   type Project,
   type Sync,
 } from "@workspace/shared"
-import { matchPage, localAddress } from "./local-identity"
+import {
+  canSelectProject,
+  matchPage,
+  localAddress,
+  sameIdentity,
+  tabIdentity,
+} from "./local-identity"
 import { forbidden } from "./site-permissions"
 import { readUiSettings } from "./ui-settings"
 import type { Fill, Message, PageContext, Pending } from "./messages"
@@ -20,7 +28,7 @@ export function pageActions(deps: {
   sync: (force?: boolean) => Promise<Sync>
   api: <T>(path: string, options?: RequestInit) => Promise<T>
   configuration: () => Promise<{ origin: string }>
-  invalidate: () => void
+  invalidate: (notify?: boolean) => void
   reserve: (
     tabId: number,
     projectId: string,
@@ -49,7 +57,7 @@ export function pageActions(deps: {
   }
   async function page(
     sender: Browser.runtime.MessageSender,
-    freshProfile: boolean
+    action: Message["type"]
   ): Promise<PageContext> {
     if (sender.frameId !== 0 || !sender.tab?.id || !sender.url)
       throw new Error("Unsupported page")
@@ -63,13 +71,29 @@ export function pageActions(deps: {
       }))
     )
       throw new Error("Enable Global Login on this site first")
-    const data = await deps.sync(localAddress(sender.url))
+    const manual = [
+      "page",
+      "suggest-fill",
+      "search-logins",
+      "fill-once",
+    ].includes(action)
+    const filling = action === "suggest-fill" || action === "fill-once"
+    const freshProfile =
+      filling || ["observe", "confirm", "pending"].includes(action)
+    const local = localAddress(sender.url)
+    const data = await deps.sync(
+      filling || (local && action !== "search-logins")
+    )
     const matched = await matchPage(
       siteProjects(data, sender.url),
       sender.url,
       sender.tab.id
     )
-    const project = matched.project ?? null
+    const project =
+      matched.project ??
+      (manual ? matched.manualProjects?.[0] : undefined) ??
+      null
+    const folders = new Map(data.projects.map((folder) => [folder.id, folder]))
     const me = await profile(freshProfile)
     if (!me.approved) {
       candidates.delete(sender.tab.id)
@@ -84,8 +108,13 @@ export function pageActions(deps: {
       accounts: project
         ? data.accounts.filter(
             (a) =>
-              (!localAddress(sender.url!) || a.project_id === project.id) &&
-              accountMatches(a, sender.url!)
+              (!local ||
+                (manual
+                  ? canSelectProject(matched, a.project_id)
+                  : a.project_id === project.id)) &&
+              accountWebsites(a, folders.get(a.project_id)).some((site) =>
+                websiteMatches(site, sender.url!)
+              )
           )
         : [],
       admin: me.is_admin || me.can_edit,
@@ -111,10 +140,7 @@ export function pageActions(deps: {
     sender: Browser.runtime.MessageSender
   ) {
     prune()
-    const context = await page(
-      sender,
-      ["observe", "confirm", "pending"].includes(message.type)
-    )
+    const context = await page(sender, message.type)
     const tabId = sender.tab!.id!
     switch (message.type) {
       case "page":
@@ -125,6 +151,75 @@ export function pageActions(deps: {
       case "manage":
         await browser.tabs.create({ url: (await deps.configuration()).origin })
         return null
+      case "search-logins":
+        return searchLogins(
+          await deps.sync(),
+          context.accounts,
+          sender.url!,
+          message.query
+        )
+      case "fill-once": {
+        const data = await deps.sync()
+        const account = data.accounts.find((a) => a.id === message.result.id)
+        const folder = data.projects.find((p) => p.id === account?.project_id)
+        const address = new URL(sender.url!)
+        const destination = address.origin + address.pathname
+        const sites = account && folder ? accountWebsites(account, folder) : []
+        const source = sites.length ? new URL(sites[0]!.url).host : folder?.name
+        if (
+          !account ||
+          !folder ||
+          account.login_type !== "password" ||
+          source !== message.result.source ||
+          sites.some((site) => websiteMatches(site, sender.url!)) ||
+          account.email !== message.result.email ||
+          account.label !== message.result.label ||
+          destination !== message.destination
+        )
+          throw new Error("Login or destination changed. Search again.")
+        const tab = await browser.tabs.get(tabId)
+        if (!tab.active || tab.url !== sender.url)
+          throw new Error("Return to the original tab and try again.")
+        const identity = await tabIdentity(tabId)
+        if (!sameIdentity(message.identity, identity))
+          throw new Error("Page changed. Search again.")
+        // Use the destination's form settings without changing the saved login.
+        const target = {
+          ...folder,
+          urls: [address.origin],
+          login_path: "",
+          selectors: context.project?.selectors ?? {
+            email: "",
+            password: "",
+            submit: "",
+            google: "",
+          },
+        }
+        const fill = await instruction(account, target)
+        fill.destination = destination
+        fill.identity = identity
+        fill.submit = context.settings.submitAfterFill
+        fill.submitIfValid = true
+        if (fill.submit) await deps.reserve(tabId, folder.id, false)
+        if (context.admin) {
+          fill.pendingId = crypto.randomUUID()
+          candidates.set(tabId, {
+            id: fill.pendingId,
+            tabId,
+            kind: "login",
+            addWebsite: true,
+            project: folder,
+            projects: data.projects,
+            matches: [account],
+            origin: address.origin,
+            website: destination,
+            email: account.email,
+            password: fill.password,
+            expires: Date.now() + 120_000,
+          })
+        }
+        return fill
+      }
       case "suggest-fill": {
         const account = context.accounts.find((a) => a.id === message.accountId)
         if (!account || !context.project)
@@ -136,7 +231,7 @@ export function pageActions(deps: {
         )
         if (
           localAddress(sender.url!) &&
-          matched.project?.id !== account.project_id
+          !canSelectProject(matched, account.project_id)
         )
           throw new Error(
             "Project identity changed. Focus the login field again."
@@ -152,7 +247,7 @@ export function pageActions(deps: {
         fill.identity = matched.identity
         fill.submit = context.settings.submitAfterFill
         fill.submitIfValid = true
-        if (fill.submit) await deps.reserve(tabId, context.project.id, false)
+        if (fill.submit) await deps.reserve(tabId, account.project_id, false)
         return fill
       }
       case "observe": {
@@ -227,7 +322,45 @@ export function pageActions(deps: {
             candidate.origin !== new URL(sender.url!).origin
           )
             throw new Error("Confirmation expired. Submit the form again.")
-          if (candidate.project?.id !== context.project?.id)
+          if (candidate.addWebsite && message.mode === "update") {
+            const data = await deps.sync(true)
+            const account = data.accounts.find(
+              (a) => a.id === candidate.matches[0]?.id
+            )
+            const folder = data.projects.find(
+              (p) => p.id === account?.project_id
+            )
+            if (
+              !account ||
+              !folder ||
+              account.id !== message.accountId ||
+              account.email !== candidate.email ||
+              account.login_type !== "password"
+            )
+              throw new Error("Saved login changed. Search again.")
+            const sites = accountWebsites(account, folder)
+            if (
+              !sites.some((site) => websiteMatches(site, candidate.website))
+            ) {
+              await deps.api(`/api/accounts/${account.id}`, {
+                method: "PUT",
+                body: JSON.stringify({
+                  ...account,
+                  websites: [
+                    ...sites,
+                    { url: normalizeWebsite(candidate.origin) },
+                  ],
+                }),
+              })
+            }
+            candidates.delete(tabId)
+            deps.invalidate(true)
+            return null
+          }
+          if (
+            !candidate.addWebsite &&
+            candidate.project?.id !== context.project?.id
+          )
             throw new Error("Project changed. Submit the form again.")
           let project =
             message.projectId === null
@@ -277,7 +410,7 @@ export function pageActions(deps: {
             { method: account ? "PUT" : "POST", body: JSON.stringify(body) }
           )
           candidates.delete(tabId)
-          deps.invalidate()
+          deps.invalidate(true)
           return null
         } finally {
           saving.delete(tabId)

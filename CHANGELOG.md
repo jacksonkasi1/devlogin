@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.0 · 2026-12-19
+
+- Saved website changes refresh open tabs. Localhost suggestions include matching logins from multiple projects while respecting saved app identities.
+- Search saved password logins by email, name, website, project or tag from either picker. Empty searches show the current site's logins.
+- Confirm the destination before using a login on another site. Editors can add that site to the existing login, save a separate copy or skip saving.
+- The inline list opens above low fields and hides the floating picker while you use it. Keyboard navigation and search focus have also improved.
+
 ## 1.2.2 · 2026-11-22
 
 - Open the Global Login repository from **Support on GitHub** in the extension footer.

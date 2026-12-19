@@ -14,7 +14,11 @@ function select<T extends Element>(
   const candidates = root.querySelectorAll<T>(selector || fallback)
   return [...candidates].find(visible) ?? null
 }
-export function detectForm(project: Project) {
+export function detectForm(
+  project: Pick<Project, "selectors"> = {
+    selectors: { email: "", password: "", submit: "", google: "" },
+  }
+) {
   const password = select<HTMLInputElement>(
     project.selectors.password,
     'input[type="password"]:not([autocomplete="new-password"])'
@@ -75,11 +79,15 @@ function setInput(input: HTMLInputElement, value: string) {
   input.blur()
 }
 export async function fillForm(instruction: Fill): Promise<string> {
-  if (
-    !isLoginPage(instruction.project, location.href) ||
-    !accountMatches(instruction.account, location.href)
-  )
-    throw new Error("This is not the saved login URL")
+  const validDestination = () =>
+    instruction.destination
+      ? !instruction.automatic &&
+        instruction.destination === location.origin + location.pathname &&
+        !!instruction.identity &&
+        sameIdentity(instruction.identity, readPageIdentity())
+      : isLoginPage(instruction.project, location.href) &&
+        accountMatches(instruction.account, location.href)
+  if (!validDestination()) throw new Error("This is not the saved login URL")
   if (
     localAddress(location.href) &&
     (!instruction.identity ||
@@ -105,13 +113,15 @@ export async function fillForm(instruction: Fill): Promise<string> {
   if (instruction.automatic && (fields.email.value || fields.password.value))
     throw new Error("Fields already contain user input")
   setInput(fields.email, instruction.account.email)
+  if (!validDestination() || !fields.password.isConnected)
+    throw new Error("Page changed before filling")
   setInput(fields.password, instruction.password)
   if (!instruction.submit) return "Email and password filled"
   await new Promise<void>((resolve) =>
     requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
   )
   if (
-    !isLoginPage(instruction.project, location.href) ||
+    !validDestination() ||
     !fields.password.isConnected ||
     (instruction.identity &&
       !sameIdentity(instruction.identity, readPageIdentity()))

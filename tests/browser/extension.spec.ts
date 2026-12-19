@@ -1574,3 +1574,201 @@ test("Other logins searches usernames and fills the keyboard selection", async (
   await expect(page.locator("#email")).toHaveValue("editor@example.test")
   await page.close()
 })
+
+test("editing a secondary localhost URL updates both pickers across tabs and survives reload", async () => {
+  await worker.evaluate(async () => {
+    // @ts-expect-error Chrome global
+    await chrome.storage.local.remove("localBindings")
+  })
+  const project = await api("/projects", "POST", { name: "Studio" })
+  const login = {
+    project_id: project.id,
+    label: "Studio production",
+    email: "studio@example.test",
+    login_type: "password",
+    websites: [{ url: "https://studio.example.test/" }],
+  }
+  const saved = await api("/accounts", "POST", {
+    ...login,
+    password: "studio-password",
+  })
+  const page = await loginPage()
+  const ui = await popup()
+  const save = async (includeLocal: boolean) => {
+    const reply = await ui.evaluate(
+      async (message) => {
+        // @ts-expect-error Chrome global
+        return chrome.runtime.sendMessage(message)
+      },
+      {
+        type: "api",
+        method: "PUT",
+        path: "/api/accounts/" + saved.id,
+        body: {
+          ...login,
+          websites: includeLocal
+            ? [...login.websites, { url: fixture }]
+            : login.websites,
+        },
+      }
+    )
+    expect(reply.ok).toBe(true)
+  }
+  const row = page.getByRole("button", { name: /Studio production · studio/ })
+  const floating = page.getByRole("region", {
+    name: "Global Login saved sign-in",
+  })
+  await expect(row).toHaveCount(0)
+  await save(true)
+  await expect(row).toBeVisible({ timeout: 2500 })
+  await expect(floating).toBeHidden()
+  await save(false)
+  await expect(row).toHaveCount(0, { timeout: 2500 })
+  await page.keyboard.press("Escape")
+  await expect(floating).toBeVisible()
+  await save(true)
+  await floating
+    .getByRole("button", { name: "Other logins (1)" })
+    .click({ timeout: 2500 })
+  await expect(
+    page.getByRole("option", { name: /Studio production/ })
+  ).toBeVisible()
+  await page.reload()
+  await page.locator("#email").focus()
+  await expect(row).toBeVisible()
+  await row.click()
+  await expect(page.locator("#email")).toHaveValue(login.email)
+  await expect(page.locator("#password")).toHaveValue("studio-password")
+  await ui.close()
+  await page.close()
+})
+
+test("inline picker fits above a low field and yields to the floating picker on Escape", async () => {
+  const page = await loginPage()
+  await page.setViewportSize({ width: 320, height: 420 })
+  await page.addStyleTag({
+    content: "form{position:fixed;bottom:8px;left:8px}input{display:block}",
+  })
+  await page.locator("#password").focus()
+  const menu = page.getByRole("region", { name: "Global Login accounts" })
+  await expect(menu).toBeVisible()
+  const bounds = (await menu.boundingBox())!
+  expect(bounds.y).toBeGreaterThanOrEqual(0)
+  expect(bounds.y + bounds.height).toBeLessThan(
+    (await page.locator("#password").boundingBox())!.y
+  )
+  await page.keyboard.press("Escape")
+  await expect(
+    page.getByRole("region", { name: "Global Login saved sign-in" })
+  ).toBeVisible()
+  await page.close()
+})
+
+for (const copy of [false, true]) {
+  test(`cross-site ${copy ? "floating search saves a copy" : "inline search adds only the website"}`, async () => {
+    const folder = await api("/projects", "POST", { name: "Billing team" })
+    const saved = await api("/accounts", "POST", {
+      project_id: folder.id,
+      label: "Finance user",
+      email: "staff@example.test",
+      password: "different-site-secret",
+      login_type: "password",
+      websites: [{ url: "https://billing.example.test/" }],
+    })
+    const page = await loginPage()
+    const menu = page.getByRole("region", { name: "Global Login accounts" })
+    await expect(menu.locator(".account-row")).toHaveCount(1)
+    if (copy) {
+      await page.keyboard.press("Escape")
+      await page.getByRole("button", { name: /Other logins/ }).click()
+      await page
+        .getByRole("combobox", { name: "Find a saved login" })
+        .fill("billing.example.test")
+    } else {
+      await page.locator("#email").fill("staff@example.test")
+    }
+    const row = copy ? page.getByRole("option") : menu.locator(".account-row")
+    await expect(row.locator(".fp-identity")).toHaveCount(1)
+    page.once("dialog", (dialog) => dialog.dismiss())
+    await row.click()
+    await expect(page.locator("#password")).toHaveValue("")
+    page.once("dialog", async (dialog) => {
+      expect(dialog.message()).toContain(fixture)
+      await dialog.accept()
+    })
+    await row.click()
+    await expect(page.locator("#password")).toHaveValue("different-site-secret")
+    await expect(page.locator("#email")).toHaveValue("staff@example.test")
+    const prompt = page.getByRole("dialog", {
+      name: "Add website to saved login?",
+    })
+    await expect(prompt).toBeVisible()
+    expect(
+      (await savedAccounts()).find((a) => a.id === saved.id)?.websites
+    ).toHaveLength(1)
+    if (copy) {
+      await prompt.getByRole("tab", { name: "New Login" }).click()
+      await prompt
+        .getByRole("button", { name: "Save login", exact: true })
+        .click()
+      await expect(prompt.getByText("Login saved")).toBeVisible()
+    } else {
+      await prompt.getByRole("button", { name: "Add website" }).click()
+      await expect(prompt.getByText("Website added")).toBeVisible()
+    }
+    const records = (await savedAccounts()).filter(
+      (a) => a.email === "staff@example.test"
+    )
+    expect(records).toHaveLength(copy ? 2 : 1)
+    expect(records.find((a) => a.id === saved.id)?.websites).toHaveLength(
+      copy ? 1 : 2
+    )
+    expect(
+      records.some((a) =>
+        a.websites?.some((site) => site.url === fixture + "/")
+      )
+    ).toBe(true)
+    expect(
+      (await api("/accounts/" + saved.id + "/password", "POST", {})).password
+    ).toBe("different-site-secret")
+    await page.reload()
+    await page.locator("#email").focus()
+    await expect(menu.getByText("staff@example.test")).toBeVisible()
+    await page.close()
+  })
+}
+
+test("an unsaved site can search, confirm and submit once without saving", async () => {
+  await worker.evaluate(async () => {
+    // @ts-expect-error Chrome global
+    await chrome.storage.local.set({ uiSettings: { submitAfterFill: true } })
+  })
+  const page = await context.newPage()
+  await page.goto("http://127.0.0.1:8798/login")
+  await expect(
+    page.getByRole("button", { name: "Search saved logins" })
+  ).toBeVisible()
+  const email = page.locator("#email")
+  await email.focus()
+  await email.pressSequentially("fixture app")
+  const menu = page.getByRole("region", { name: "Global Login accounts" })
+  await expect(menu.locator(".fp-identity")).toHaveCount(1)
+  await email.fill("")
+  await expect(menu).toBeHidden()
+  await email.fill("login@example.com")
+  await expect(menu.locator(".fp-identity")).toHaveCount(1)
+  await page.screenshot({ path: "test-results/cross-site-search.png" })
+  page.once("dialog", (dialog) => dialog.accept())
+  await email.press("ArrowDown")
+  await page.keyboard.press("Enter")
+  await expect(page.locator("body")).toHaveAttribute("data-count", "1")
+  await page.getByRole("button", { name: "Not now" }).click()
+  await expect(page.getByRole("dialog")).toBeHidden()
+  expect((await savedAccounts()).length).toBe(1)
+  await page.reload()
+  await expect(
+    page.getByRole("button", { name: "Search saved logins" })
+  ).toBeVisible()
+  await expect(email).toHaveValue("")
+  await page.close()
+})

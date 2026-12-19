@@ -7,7 +7,19 @@ import type {
 } from "@workspace/shared"
 import type { PageIdentity } from "./local-identity"
 import type { UiSettings } from "./ui-settings"
+export type LoginResult = Pick<Account, "id" | "label" | "email"> & {
+  source: string
+  rank: number
+  local: boolean
+}
 export type Message =
+  | { type: "search-logins"; query: string }
+  | {
+      type: "fill-once"
+      result: LoginResult
+      destination: string
+      identity: PageIdentity
+    }
   | { type: "identify-local"; projectId: string }
   | { type: "ui-settings"; settings: Partial<UiSettings> }
   | { type: "login" }
@@ -67,6 +79,7 @@ export type PageContext = {
   admin: boolean
 }
 export type Pending = {
+  addWebsite?: boolean
   projects?: Project[]
   id: string
   project: Project | null
@@ -82,6 +95,8 @@ export type Fill = {
   account: Account
   password: string
   submit: boolean
+  pendingId?: string
+  destination?: string
   automatic?: boolean
   submitIfValid?: boolean
   identity?: PageIdentity

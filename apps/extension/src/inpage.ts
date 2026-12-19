@@ -1,3 +1,5 @@
+import { readPageIdentity } from "./local-identity"
+import { privateIdentity, selectLogin } from "./search-selection"
 import { floatingPicker } from "./floating-picker"
 import pickerCss from "./floating-picker.css?inline"
 import { configureIconBackend } from "@workspace/shared"
@@ -11,7 +13,7 @@ import {
 import { createElement } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { ItemIcon } from "@workspace/ui/components/login-icon"
-import type { PageContext, Pending, Fill } from "./messages"
+import type { PageContext, Pending, Fill, LoginResult } from "./messages"
 import { send } from "./client"
 import type { UiSettings } from "./ui-settings"
 import themeCss from "./inline-theme.css?inline"
@@ -28,7 +30,7 @@ button,input,select { font:inherit; color:inherit; } button { cursor:pointer; bo
 .dropdown .account-row:is(:hover,:focus-visible),.dropdown .manage:is(:hover,:focus-visible) {background:var(--accent);color:var(--accent-foreground);outline:none}
 .login-icon {flex-shrink:0}.login-icon > span {position:relative;display:flex;align-items:center;justify-content:center;width:30px;height:30px;border:0;border-radius:6px;background:light-dark(hsl(var(--tone) 75% 93%),hsl(var(--tone) 30% 23%));color:light-dark(hsl(var(--tone) 65% 32%),hsl(var(--tone) 65% 78%));font-size:18px}.login-icon svg {width:16px;height:16px}.login-icon img {position:absolute;width:20px;height:20px;object-fit:contain;background:inherit}
 .account-text {min-width:0}.account-label,.account-email {display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.account-label {font-weight:500}.account-email {font-size:12px;color:var(--muted-foreground)}
-.dropdown-footer {display:flex;justify-content:flex-end;padding:2px 4px}.dropdown .manage {display:flex;align-items:center;justify-content:center;width:26px;height:26px;padding:4px;border:0;border-radius:5px;cursor:pointer;transition:background-color 150ms,color 150ms}
+.dropdown-footer {position:sticky;bottom:-4px;background:var(--popover);display:flex;align-items:center;justify-content:flex-end;padding:4px 8px;border-top:1px solid var(--border)}.dropdown .manage {display:flex;align-items:center;justify-content:center;width:26px;height:26px;padding:4px;border:0;border-radius:5px;cursor:pointer;transition:background-color 150ms,color 150ms}
 .muted {color:light-dark(#666,#aaa);font-size:12px}.prompt {width:320px;right:16px;top:16px}.prompt h2{font-size:16px;margin:0 0 8px}.prompt p{margin:6px 0;overflow-wrap:anywhere}.prompt label {display:block;margin-top:10px}.prompt input,.prompt select {display:block;width:100%;margin:5px 0;padding:8px;background:transparent;border:1px solid light-dark(#ddd,#555);border-radius:8px}.actions{display:flex;gap:8px;margin-top:14px}.actions button{flex:1}.error{color:light-dark(#b91c1c,#fca5a5)}
 .prompt {width:360px;max-width:calc(100vw - 24px);max-height:calc(100vh - 32px);overflow:auto;background:var(--popover);color:var(--popover-foreground);border-color:var(--border);border-radius:10px;padding:16px;box-shadow:0 8px 30px #0003}
 .prompt-header {display:flex;align-items:center;gap:9px;margin-bottom:16px}.prompt-header h2 {flex:1;font-size:15px;font-weight:600;margin:0}.brand-icon {color:var(--primary)}.prompt .close {border:0;padding:0;width:24px;height:24px;font-size:22px;color:var(--muted-foreground)}
@@ -47,6 +49,17 @@ function node<K extends keyof HTMLElementTagNameMap>(
   if (cls) result.className = cls
   return result
 }
+function currentLogins(context: PageContext) {
+  const metadata = Object.values(readPageIdentity()).join(" ").toLowerCase()
+  return orderLogins(context.accounts, "priority", (account) =>
+    [account.label.split(" · ")[0]!, ...(account.tags ?? [])].some(
+      (value) => value.length > 2 && metadata.includes(value.toLowerCase())
+    )
+      ? 1
+      : 0
+  )
+}
+
 export function inpage(
   fill: (instruction: Fill) => Promise<unknown>,
   refresh: () => Promise<void>
@@ -85,11 +98,16 @@ export function inpage(
   let promptId = ""
   let expiry: ReturnType<typeof setTimeout> | undefined
   const iconRoots: Root[] = []
+  let updateQuery: ((query: string) => void) | undefined
+  let activeQuery = ""
   function closeSuggestions() {
+    updateQuery = undefined
+    activeQuery = ""
     for (const root of iconRoots) root.unmount()
     iconRoots.length = 0
     suggestion?.remove()
     suggestion = null
+    if (pill) pill.hidden = false
     activate.clear()
   }
   let suppressFocus = false
@@ -106,16 +124,24 @@ export function inpage(
     const width = Math.min(340, Math.max(300, rect.width), innerWidth - 16)
     element.style.width = `${Math.max(0, width)}px`
     element.style.left = `${Math.max(8, Math.min(rect.left, innerWidth - width - 8))}px`
-    element.style.top = `${rect.bottom + 4}px`
-    element.style.maxHeight = `${Math.max(0, Math.min(300, innerHeight - rect.bottom - 12))}px`
+    const below = innerHeight - rect.bottom - 12
+    const above = rect.top - 12
+    const flip = below < Math.min(300, element.scrollHeight) && above > below
+    element.style.top = flip ? "auto" : `${rect.bottom + 4}px`
+    element.style.bottom = flip ? `${innerHeight - rect.top + 4}px` : "auto"
+    element.style.maxHeight = `${Math.max(0, Math.min(300, flip ? above : below))}px`
   }
-  function suggest(input: HTMLInputElement, context: PageContext) {
+  function suggest(
+    input: HTMLInputElement,
+    context: PageContext,
+    initialQuery = ""
+  ) {
     if (suppressFocus && input === anchor) {
       suppressFocus = false
       return
     }
     closeSuggestions()
-    if (!context.project || !context.accounts.length) return
+    if (!context.accounts.length && !initialQuery) return
     setSettings(context.settings)
     anchor = input
     const menu = node("div", "", "surface dropdown")
@@ -128,25 +154,32 @@ export function inpage(
         event.preventDefault()
     })
     if (context.backend) configureIconBackend(context.backend)
-    const metadata = [
-      document.title,
-      document
-        .querySelector('meta[name="application-name"]')
-        ?.getAttribute("content"),
-      document
-        .querySelector('meta[property="og:site_name"]')
-        ?.getAttribute("content"),
-    ]
-      .filter(Boolean)
-      .join(" ")
-      .toLowerCase()
-    const suggestions = orderLogins(context.accounts, "priority", (a) =>
-      [a.label, ...(a.tags ?? [])].some(
-        (value) => value.length > 2 && metadata.includes(value.toLowerCase())
-      )
-        ? 1
-        : 0
-    )
+    const suggestions = currentLogins(context)
+    const status = node("small", "", "error")
+    status.setAttribute("role", "status")
+    function bindRow(
+      button: HTMLButtonElement,
+      account: LoginResult | { id: string }
+    ) {
+      const select = async () => {
+        if (button.disabled || !button.isConnected) return
+        button.disabled = true
+        try {
+          if (await selectLogin(account, fill)) closeSuggestions()
+        } catch (error) {
+          status.textContent =
+            error instanceof Error ? error.message : "Could not fill"
+          position(menu)
+        } finally {
+          button.disabled = false
+        }
+      }
+      activate.set(button, select)
+      button.onclick = (event) => {
+        if (event.isTrusted) void select()
+      }
+    }
+    const localRows = new Map<string, HTMLButtonElement>()
     for (const account of suggestions) {
       const button = node(
         "button",
@@ -165,7 +198,8 @@ export function inpage(
         createElement(ItemIcon, {
           icon: account.icon,
           savedIcon: account.favicon,
-          website: accountWebsites(account, context.project)[0]?.url,
+          website: accountWebsites(account, context.project ?? undefined)[0]
+            ?.url,
         })
       )
       const text = node("span", "", "account-text")
@@ -174,24 +208,8 @@ export function inpage(
         node("span", account.email, "account-email")
       )
       button.append(icon, text)
-      const select = async () => {
-        if (button.disabled) return
-        button.disabled = true
-        try {
-          await fill(
-            await send<Fill>({ type: "suggest-fill", accountId: account.id })
-          )
-          closeSuggestions()
-        } catch (error) {
-          button.title =
-            error instanceof Error ? error.message : "Could not fill"
-          button.disabled = false
-        }
-      }
-      activate.set(button, select)
-      button.onclick = (event) => {
-        if (event.isTrusted) void select()
-      }
+      localRows.set(account.id, button)
+      bindRow(button, account)
       menu.append(button)
     }
     const footer = node("div", "", "dropdown-footer")
@@ -229,10 +247,68 @@ export function inpage(
       void send({ type: "manage" }).catch(() => {})
       closeSuggestions()
     }
-    footer.append(manage)
-    menu.append(footer)
+    const count = node(
+      "span",
+      suggestions.length === 1 ? "1 login" : suggestions.length + " logins",
+      "muted"
+    )
+    count.setAttribute("role", "status")
+    count.style.marginRight = "auto"
+    footer.append(count, manage)
+    menu.append(status, footer)
+    if (input.type !== "password") {
+      let version = 0
+      updateQuery = async (query) => {
+        const current = ++version
+        activeQuery = query
+        status.textContent = ""
+        const savedRows = new Set(localRows.values())
+        for (const button of activate.keys())
+          if (!savedRows.has(button)) activate.delete(button)
+        menu.replaceChildren(status, footer)
+        menu.scrollTop = 0
+        if (!query) {
+          if (!localRows.size) return closeSuggestions()
+          menu.prepend(...localRows.values())
+          count.textContent =
+            localRows.size === 1 ? "1 login" : localRows.size + " logins"
+          position(menu)
+          return
+        }
+        count.textContent = "Searching…"
+        try {
+          const results = await send<LoginResult[]>({
+            type: "search-logins",
+            query,
+          })
+          if (version !== current || suggestion !== menu) return
+          count.textContent = !results.length
+            ? "No matching logins"
+            : results.length === 1
+              ? "1 login"
+              : results.length + " logins"
+          for (const result of results) {
+            const local = localRows.get(result.id)
+            if (local) {
+              menu.insertBefore(local, status)
+              continue
+            }
+            const button = node("button", "", "account-row")
+            button.type = "button"
+            button.append(privateIdentity(result))
+            bindRow(button, result)
+            menu.insertBefore(button, status)
+          }
+          position(menu)
+        } catch {
+          if (version === current) count.textContent = "Search unavailable"
+        }
+      }
+      if (initialQuery) updateQuery(initialQuery)
+    }
     shadow.append(menu)
     suggestion = menu
+    if (pill) pill.hidden = true
     applyTheme()
     position(menu)
   }
@@ -289,6 +365,7 @@ export function inpage(
     menu.append(button)
     shadow.append(menu)
     suggestion = menu
+    if (pill) pill.hidden = true
     applyTheme()
     position(menu)
     return true
@@ -301,11 +378,13 @@ export function inpage(
     pill = undefined
     pillKey = ""
   }
-  function floating(context: PageContext | null) {
-    const accounts =
-      context?.accounts.filter((a) => a.login_type === "password") ?? []
+  function floating(context: PageContext | null, force = false) {
+    const accounts = context
+      ? currentLogins(context).filter((a) => a.login_type === "password")
+      : []
     if (
-      !accounts.length ||
+      !context ||
+      !!prompt ||
       dismissedUrl === location.href ||
       context?.settings.floatingLogin === false
     ) {
@@ -317,37 +396,44 @@ export function inpage(
       context?.settings.submitAfterFill,
       ...accounts.map((a) => [a.id, a.label, a.email]),
     ])
-    if (pill && key === pillKey) return
+    if (pill && key === pillKey && !force) return
+    const search = pill?.querySelector<HTMLInputElement>(".fp-search")
+    const query = search?.value
+    const focused = !!search && shadow.activeElement === search
     clearPill()
     pillKey = key
-    const box = floatingPicker(
+    const { box, expand } = floatingPicker(
       accounts,
       context?.settings.submitAfterFill ?? true,
-      async (id) => {
-        await fill(await send<Fill>({ type: "suggest-fill", accountId: id }))
-      },
+      fill,
       () => {
         dismissedUrl = location.href
         clearPill()
       }
     )
+    box.hidden = !!suggestion
     shadow.append(box)
     pill = box
+    if (query !== undefined && !box.hidden && focused) expand(query)
     applyTheme()
   }
   function showPending(pending: Pending) {
     if (pending.id === promptId) return
+    closeSuggestions()
     prompt?.remove()
     clearTimeout(expiry)
     promptId = pending.id
     const box = node("section", "", "surface prompt")
     prompt = box
+    clearPill()
     box.setAttribute("role", "dialog")
     box.setAttribute(
       "aria-label",
-      pending.matches.length
-        ? "Update password in Global Login?"
-        : "Save login to Global Login?"
+      pending.addWebsite
+        ? "Add website to saved login?"
+        : pending.matches.length
+          ? "Update password in Global Login?"
+          : "Save login to Global Login?"
     )
     let mode: "new" | "update" = pending.matches.length ? "update" : "new"
     const header = node("div", "", "prompt-header")
@@ -465,7 +551,13 @@ export function inpage(
     }
     box.append(newFields, updateFields)
     box.append(
-      node("p", "Form submitted · Sign-in not verified", "muted detection-note")
+      node(
+        "p",
+        pending.addWebsite
+          ? `Website: ${new URL(pending.website).origin}. Sign-in not verified.`
+          : "Form submitted · Sign-in not verified",
+        "muted detection-note"
+      )
     )
     const error = node("p", "", "error")
     error.setAttribute("role", "alert")
@@ -490,8 +582,17 @@ export function inpage(
       newTab.setAttribute("aria-selected", String(mode === "new"))
       updateTab.setAttribute("aria-selected", String(mode === "update"))
       heading.textContent =
-        mode === "new" ? "Save login?" : "Update saved login?"
-      save.textContent = mode === "new" ? "Save login" : "Update saved"
+        mode === "new"
+          ? "Save login?"
+          : pending.addWebsite
+            ? "Add website to saved login?"
+            : "Update saved login?"
+      save.textContent =
+        mode === "new"
+          ? "Save login"
+          : pending.addWebsite
+            ? "Add website"
+            : "Update saved"
     }
     newTab.onclick = () => {
       mode = "new"
@@ -525,7 +626,14 @@ export function inpage(
         })
         await refresh()
         box.replaceChildren(
-          node("h2", mode === "update" ? "Password updated" : "Login saved"),
+          node(
+            "h2",
+            mode === "update"
+              ? pending.addWebsite
+                ? "Website added"
+                : "Password updated"
+              : "Login saved"
+          ),
           node("p", "Synced with Global Login", "muted")
         )
         expiry = setTimeout(close, 2000)
@@ -541,6 +649,7 @@ export function inpage(
     }
     actions.append(dismiss, save)
     box.append(actions)
+    box.hidden = !!suggestion
     shadow.append(box)
     applyTheme()
     expiry = setTimeout(close, Math.max(1, pending.expires - Date.now()))
@@ -570,7 +679,7 @@ export function inpage(
       return
     if (event.target !== anchor && !event.composedPath().includes(host)) return
     if (event.key === "Enter") {
-      if (event.target === anchor && !event.isComposing) {
+      if (event.target === anchor && !event.isComposing && !anchor?.value) {
         const row = suggestion.querySelector<HTMLButtonElement>(
           ".account-row:not(:disabled)"
         )
@@ -608,6 +717,13 @@ export function inpage(
   window.addEventListener("resize", reposition)
   return {
     floating,
+    hasSuggestions: () => !!suggestion,
+    currentQuery: () => activeQuery,
+    search(input: HTMLInputElement, context: PageContext) {
+      const query = input.value.trim()
+      if (anchor === input && updateQuery) updateQuery(query)
+      else if (query && !suggestion) suggest(input, context, query)
+    },
     suggest,
     signup,
     setSettings,

@@ -86,8 +86,19 @@ export async function matchPage(
           sameIdentity(binding.identity, identity)
       )
   )
-  if (bindings.length)
-    return { project: matches.length === 1 ? matches[0] : undefined, identity }
+  if (bindings.length) {
+    if (matches.length !== 1) return { project: undefined, identity }
+    // A verified app can also use saved URLs from unbound folders manually.
+    // Never include a project explicitly bound to another application.
+    return {
+      project: matches[0],
+      identity,
+      manualProjects: eligible.filter(
+        (project) =>
+          !bindings.some((binding) => binding.projectId === project.id)
+      ),
+    }
+  }
   if (eligible.length === 1) return { project: eligible[0], identity }
   // Several projects share this port: recognise the running one by its declared name.
   const declared = [identity.application, identity.site, identity.title]
@@ -98,8 +109,22 @@ export async function matchPage(
       project.name.trim().length > 2 &&
       declared.includes(project.name.trim().toLowerCase())
   )
-  // Generic/identical metadata cannot distinguish two applications. Never guess.
-  return { project: named.length === 1 ? named[0] : undefined, identity }
+  // A title hint can rank a project, but it must not hide other saved URLs.
+  // Only manual selection can use these alternatives on an unbound port.
+  return {
+    project: named.length === 1 ? named[0] : undefined,
+    identity,
+    manualProjects: eligible,
+  }
+}
+export function canSelectProject(
+  match: Awaited<ReturnType<typeof matchPage>>,
+  projectId: string
+) {
+  return (
+    match.project?.id === projectId ||
+    !!match.manualProjects?.some((project) => project.id === projectId)
+  )
 }
 export async function bindLocalProject(
   project: Project,
@@ -121,8 +146,9 @@ export async function bindLocalProject(
       ...bindings.filter(
         (item) =>
           !(
-            item.projectId === project.id &&
-            item.origin === new URL(address).origin
+            item.origin === new URL(address).origin &&
+            (item.projectId === project.id ||
+              sameIdentity(item.identity, identity))
           )
       ),
       { projectId: project.id, origin: new URL(address).origin, identity },

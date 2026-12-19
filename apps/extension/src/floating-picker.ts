@@ -1,4 +1,7 @@
 import brandSvg from "../../web/public/favicon.svg?raw"
+import { send } from "./client"
+import { privateIdentity, selectLogin } from "./search-selection"
+import type { Fill, LoginResult } from "./messages"
 import type { Account } from "@workspace/shared"
 
 function element<K extends keyof HTMLElementTagNameMap>(
@@ -12,7 +15,9 @@ function element<K extends keyof HTMLElementTagNameMap>(
   return el
 }
 
-function identity(account: Account) {
+type Choice = Account | LoginResult
+function identity(account: Choice) {
+  if ("source" in account && !account.local) return [privateIdentity(account)]
   const avatar = element(
     "span",
     "fp-avatar",
@@ -30,7 +35,7 @@ function identity(account: Account) {
 export function floatingPicker(
   accounts: Account[],
   submit: boolean,
-  fill: (id: string) => Promise<void>,
+  fill: (instruction: Fill) => Promise<unknown>,
   dismiss: () => void
 ) {
   const box = element("section", "surface floating-login")
@@ -48,30 +53,42 @@ export function floatingPicker(
   const error = element("small", "fp-error")
   error.setAttribute("role", "status")
   let busy = false
-  async function use(account: Account, event: Event) {
+  async function use(account: Choice, event: Event) {
     if (!event.isTrusted || busy || !box.isConnected) return
     busy = true
     try {
-      await fill(account.id)
-      dismiss()
-    } catch {
-      error.textContent = "Could not fill this login. Try again."
+      if (await selectLogin(account, fill)) dismiss()
+    } catch (failure) {
+      error.textContent =
+        failure instanceof Error
+          ? failure.message
+          : "Could not fill this login. Try again."
     } finally {
       busy = false
     }
   }
-  const first = accounts[0]!
-  primary.onclick = (e) => void use(first, e)
-  bar.append(...identity(first), primary, close())
-  other.setAttribute("aria-expanded", "false")
+  const first = accounts[0]
+  if (first) {
+    other.textContent =
+      accounts.length > 1
+        ? `Other logins (${accounts.length - 1})`
+        : "Other logins"
+    primary.onclick = (e) => void use(first, e)
+    bar.append(...identity(first), primary, close())
+  } else {
+    primary.textContent = "Search saved logins"
+    primary.onclick = () => expand()
+    bar.append(primary, close())
+    box.classList.add("fp-search-only")
+  }
   function compact() {
     box.classList.remove("fp-expanded")
     box.replaceChildren(bar)
-    if (accounts.length > 1) box.append(other)
+    if (first) box.append(other)
     box.append(error)
     other.setAttribute("aria-expanded", "false")
   }
-  function expand() {
+  function expand(initial = "") {
     box.classList.add("fp-expanded")
     other.setAttribute("aria-expanded", "true")
     const header = element("div", "fp-searchbar")
@@ -80,9 +97,11 @@ export function floatingPicker(
     mark.alt = ""
     mark.setAttribute("aria-hidden", "true")
     const search = element("input", "fp-search")
-    search.placeholder = "Type to find a login…"
+    search.placeholder = "Search all logins, emails or websites…"
+    search.value = initial
     search.setAttribute("aria-label", "Find a saved login")
     search.autocomplete = "off"
+    search.spellcheck = false
     search.setAttribute("role", "combobox")
     search.setAttribute("aria-expanded", "true")
     search.setAttribute("aria-controls", "fp-results")
@@ -97,7 +116,7 @@ export function floatingPicker(
       "↵  " + action + "　 ↑ ↓  Select login"
     )
     box.replaceChildren(header, list, footer, error)
-    let results = accounts
+    let results: Choice[] = accounts
     let active = 0
     function highlight(index: number) {
       active = index
@@ -110,11 +129,22 @@ export function floatingPicker(
         row.scrollIntoView({ block: "nearest" })
       } else search.removeAttribute("aria-activedescendant")
     }
-    function render() {
-      const q = search.value.trim().toLowerCase()
-      results = accounts.filter((a) =>
-        (a.label + " " + a.email).toLowerCase().includes(q)
-      )
+    let version = 0
+    async function render() {
+      const current = ++version
+      const query = search.value.trim()
+      results = []
+      error.textContent = ""
+      try {
+        const next = query
+          ? await send<LoginResult[]>({ type: "search-logins", query })
+          : accounts
+        if (current !== version || !box.contains(search)) return
+        results = next
+      } catch {
+        if (current !== version) return
+        error.textContent = "Could not search saved logins."
+      }
       list.replaceChildren()
       results.forEach((a, i) => {
         const row = element("button", "fp-row")
@@ -129,21 +159,32 @@ export function floatingPicker(
           if (active !== i) highlight(i)
         }
         row.onpointerdown = (e) => e.preventDefault()
-        row.onclick = (e) => void use(a, e)
+        row.onclick = (e) => {
+          if (current === version) void use(a, e)
+        }
         list.append(row)
       })
-      if (!results.length)
-        list.append(element("p", "fp-empty", "No matching logins"))
+      if (!results.length && !error.textContent)
+        list.append(
+          element(
+            "p",
+            "fp-empty",
+            query ? "No matching logins" : "Type to search all saved logins"
+          )
+        )
       highlight(results.length ? 0 : -1)
     }
-    search.oninput = render
+    search.oninput = (event) => {
+      if (event.isTrusted) void render()
+    }
     search.onkeydown = (e) => {
       if (e.isComposing) return
       if (e.key === "Escape") {
         e.preventDefault()
         e.stopPropagation()
         compact()
-        other.focus()
+        const trigger = first ? other : primary
+        trigger.focus()
         return
       }
       if (!results.length) return
@@ -161,10 +202,10 @@ export function floatingPicker(
         )
       }
     }
-    render()
+    void render()
     search.focus({ preventScroll: true })
   }
-  other.onclick = expand
+  other.onclick = () => expand()
   compact()
-  return box
+  return { box, expand }
 }

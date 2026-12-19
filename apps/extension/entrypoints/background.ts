@@ -16,6 +16,7 @@ import {
   matchPage,
   localAddress,
   bindLocalProject,
+  canSelectProject,
 } from "../src/local-identity"
 import { pageActions } from "../src/page-actions"
 import { readUiSettings, saveUiSettings } from "../src/ui-settings"
@@ -53,17 +54,49 @@ export default defineBackground(() => {
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) {
         await browser.storage.local.remove("token")
-        cache = null
+        invalidate(true)
       }
-      if (error instanceof ApiError && error.status === 403) cache = null
+      if (error instanceof ApiError && error.status === 403) invalidate()
       throw error
     }
   }
-  async function sync(force = false) {
+  let pendingSync: Promise<Sync> | undefined
+  function notifyTabs() {
+    void browser.tabs
+      .query({})
+      .then((tabs) =>
+        Promise.allSettled(
+          tabs
+            .filter((tab) => tab.id)
+            .map((tab) =>
+              browser.tabs.sendMessage(tab.id!, { type: "logins-changed" })
+            )
+        )
+      )
+      .catch(() => {})
+  }
+  function invalidate(notify = false) {
+    cache = null
+    pendingSync = undefined
+    if (notify) notifyTabs()
+  }
+  async function sync(force = false): Promise<Sync> {
+    if (pendingSync) return pendingSync
     if (!force && cache && Date.now() - cache.at < 30_000) return cache.data
-    const data = await api<Sync>("/api/sync")
-    cache = { data, at: Date.now() }
-    return data
+    const request = api<Sync>("/api/sync")
+      .then((data) => {
+        if (pendingSync !== request)
+          throw new Error("Login data changed. Refresh and try again.")
+        const changed = cache && cache.data.revision !== data.revision
+        cache = { data, at: Date.now() }
+        if (changed) notifyTabs()
+        return data
+      })
+      .finally(() => {
+        if (pendingSync === request) pendingSync = undefined
+      })
+    pendingSync = request
+    return request
   }
   async function context(
     address: string,
@@ -187,9 +220,7 @@ export default defineBackground(() => {
     sync,
     api,
     configuration,
-    invalidate: () => {
-      cache = null
-    },
+    invalidate,
   })
   async function handle(
     message: Message,
@@ -211,6 +242,8 @@ export default defineBackground(() => {
         [
           "page",
           "suggest-fill",
+          "search-logins",
+          "fill-once",
           "observe",
           "pending",
           "confirm",
@@ -234,9 +267,7 @@ export default defineBackground(() => {
         )
         if (!project) throw new Error("Project not found")
         const result = await bindLocalProject(project, tab.url, tab.id)
-        await browser.tabs
-          .sendMessage(tab.id, { type: "local-identity-changed" })
-          .catch(() => {})
+        notifyTabs()
         return result
       }
       case "ui-settings":
@@ -250,6 +281,7 @@ export default defineBackground(() => {
             ? [...new Set([...(excluded as string[]), address])]
             : (excluded as string[]).filter((value) => value !== address),
         })
+        notifyTabs()
         return null
       }
       case "login": {
@@ -297,7 +329,7 @@ export default defineBackground(() => {
           { method: "POST", body: JSON.stringify({ code, verifier }) }
         )
         await browser.storage.local.set({ token })
-        cache = null
+        invalidate(true)
         return { ok: true }
       }
       case "logout":
@@ -306,7 +338,7 @@ export default defineBackground(() => {
           await api("/api/auth/logout", { method: "POST", body: "{}" })
         } finally {
           await browser.storage.local.remove("token")
-          cache = null
+          invalidate(true)
         }
         return { ok: true }
       case "configure": {
@@ -323,7 +355,7 @@ export default defineBackground(() => {
           throw new Error("Use a HTTPS origin, or HTTP localhost")
         await browser.storage.local.set({ origin: parsed.origin })
         await browser.storage.local.remove("token")
-        cache = null
+        invalidate(true)
         return { ok: true }
       }
       case "snapshot": {
@@ -389,7 +421,13 @@ export default defineBackground(() => {
             ? { body: JSON.stringify(message.body) }
             : {}),
         })
-        if (message.method && message.method !== "GET") cache = null
+        if (
+          message.method &&
+          message.method !== "GET" &&
+          /^\/api\/(accounts|projects|preferences)(\/|$)/.test(message.path) &&
+          !message.path.endsWith("/password")
+        )
+          invalidate(true)
         return result
       }
       case "open-fill": {
@@ -480,19 +518,17 @@ export default defineBackground(() => {
           tab.url,
           tab.id
         )
-        if (localAddress(tab.url) && matched.project?.id !== project.id)
+        if (localAddress(tab.url) && !canSelectProject(matched, project.id))
           throw new Error(
             "Local project identity does not match. Identify this local project from Home first."
           )
-        if (
-          !isLoginPage(accountProject(project, account, tab.url), tab.url) ||
-          (localAddress(tab.url) && matched.project?.id !== project.id)
-        ) {
+        const target = accountProject(folder!, account, tab.url)
+        if (!isLoginPage(target, tab.url)) {
           const environment =
             project.urls.find(
               (value) => new URL(value).origin === new URL(tab.url!).origin
             ) ?? project.urls[0]!
-          await browser.tabs.create({ url: loginUrl(project, environment) })
+          await browser.tabs.create({ url: loginUrl(target, environment) })
           return {
             message:
               "Login page opened. Open Global Login there and choose Login.",
@@ -510,7 +546,7 @@ export default defineBackground(() => {
             : ""
         const result = (await browser.tabs.sendMessage(tab.id, {
           type: "fill",
-          project: accountProject(project, account, tab.url),
+          project: target,
           account,
           password,
           submit: message.submit,
